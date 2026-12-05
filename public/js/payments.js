@@ -75,7 +75,13 @@
   }
 
   // Invoice vehicle is saved as "PLATE (Model)"; older rows may hold only a plate or only a model.
-  function parseInvoiceVehicle(vehicle) {
+  function parseInvoiceVehicle(vehicle, inv) {
+    if (inv && inv.vehicle_plate && inv.vehicle_plate !== '—') {
+      return {
+        number: String(inv.vehicle_plate).toUpperCase(),
+        model: (inv.vehicle_model && inv.vehicle_model !== '—') ? inv.vehicle_model : (inv.vehicle ? inv.vehicle.replace(inv.vehicle_plate, '').replace(/[()]/g, '').trim() : '—') || '—'
+      };
+    }
     var v = String(vehicle || '').trim();
     if (!v) return { number: '—', model: '—' };
     // Plates may contain spaces/dashes ("KL09 E 4567"), so take everything before the first "("
@@ -86,9 +92,17 @@
       // Fallback labels look like "Sedan (KL66996)" - drop the repeated plate
       var dup = model.toLowerCase().lastIndexOf('(' + plate.toLowerCase() + ')');
       if (dup !== -1) model = model.slice(0, dup).trim();
+      if (!/\d/.test(plate) && /\d/.test(model)) {
+        var temp = plate;
+        plate = model;
+        model = temp;
+      }
       return { number: plate.toUpperCase(), model: model || '—' };
     }
-    if (/\d/.test(v) && !/\s/.test(v)) return { number: v.toUpperCase(), model: '—' };
+    var clean = v.replace(/[\s-]/g, '');
+    if (/[A-Za-z]/.test(clean) && /\d/.test(clean) && clean.length <= 15) {
+      return { number: v.toUpperCase(), model: '—' };
+    }
     return { number: '—', model: v };
   }
 
@@ -223,8 +237,8 @@
 
   function matchesSearch(inv, query) {
     if (!query) return true;
-    var veh = parseInvoiceVehicle(inv.vehicle);
-    var haystack = (inv.id + ' ' + inv.customer + ' ' + veh.number + ' ' + veh.model).toLowerCase();
+    var veh = parseInvoiceVehicle(inv.vehicle, inv);
+    var haystack = (inv.id + ' ' + (inv.customer || '') + ' ' + (inv.phone || '') + ' ' + veh.number + ' ' + veh.model).toLowerCase();
     if (haystack.indexOf(query) !== -1) return true;
     // Ignore spaces/dashes on both sides so "kl09e4567", "KL 765", "kl-765" all match
     var compactQuery = query.replace(/[\s-]+/g, '');
@@ -300,7 +314,7 @@
     tableBody.innerHTML = '';
     pageItems.forEach(function (inv, idx) {
       var tr = document.createElement('tr');
-      var veh = parseInvoiceVehicle(inv.vehicle);
+      var veh = parseInvoiceVehicle(inv.vehicle, inv);
       tr.className = 'inv-row' + (inv.id === selectedId ? ' selected' : '');
       tr.dataset.id = inv.id;
       tr.innerHTML =
@@ -317,6 +331,7 @@
       tr.addEventListener('click', function () { selectInvoice(inv.id); });
       tableBody.appendChild(tr);
     });
+    renderPageNumbers(totalPages);
 
     if (emptyState) emptyState.style.display = filtered.length ? 'none' : 'block';
     if (pageInfo) {
@@ -332,16 +347,40 @@
     if (nextBtn) nextBtn.disabled = currentPage >= totalPages;
   }
 
+  function renderPageNumbers(totalPages) {
+    var wrap = document.getElementById('invoicePageNums');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    // Show at most 5 page buttons around the current page
+    var first = Math.max(1, Math.min(currentPage - 2, totalPages - 4));
+    var last = Math.min(totalPages, first + 4);
+    for (var p = first; p <= last; p++) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'page-num' + (p === currentPage ? ' active' : '');
+      b.textContent = p;
+      if (p === currentPage) b.setAttribute('aria-current', 'page');
+      b.addEventListener('click', (function (page) {
+        return function () { currentPage = page; renderTable(); };
+      })(p));
+      wrap.appendChild(b);
+    }
+  }
+
   function selectInvoice(id) {
     var inv = findInvoice(id);
     if (!inv) return;
     selectedId = id;
 
-    var pv = parseInvoiceVehicle(inv.vehicle);
+    var pv = parseInvoiceVehicle(inv.vehicle, inv);
     document.getElementById('previewCustomerName').textContent = inv.customer || '—';
-    document.getElementById('previewCustomerPhone').textContent = inv.phone || '—';
+    var phoneEl = document.getElementById('previewCustomerPhone');
+    if (phoneEl) {
+      var rawPhone = (inv.phone || '').trim();
+      phoneEl.textContent = (rawPhone && rawPhone.toLowerCase() !== 'not provided') ? rawPhone : '—';
+    }
     document.getElementById('previewVehiclePlate').textContent = pv.number !== '—' ? pv.number : (pv.model !== '—' ? pv.model : '—');
-    document.getElementById('previewVehicleModel').textContent = pv.number !== '—' && pv.model !== '—' ? pv.model : 'Vehicle';
+    document.getElementById('previewVehicleModel').textContent = pv.number !== '—' && pv.model !== '—' ? pv.model : (pv.number !== '—' ? 'Vehicle' : '—');
 
     tableBody.querySelectorAll('tr').forEach(function (row, i) {
       var filtered = getFiltered();
@@ -394,7 +433,8 @@
   function clearPreview() {
     document.getElementById('previewMeta').textContent = 'No invoice selected';
     document.getElementById('previewCustomerName').textContent = '—';
-    document.getElementById('previewCustomerPhone').textContent = '—';
+    var phoneEl = document.getElementById('previewCustomerPhone');
+    if (phoneEl) phoneEl.textContent = '—';
     document.getElementById('previewVehiclePlate').textContent = '—';
     document.getElementById('previewVehicleModel').textContent = 'Vehicle';
     document.getElementById('previewService').textContent = 'Create or complete a wash to see billing here';
@@ -408,14 +448,9 @@
   if (filterSelect) {
     // Dashboard "Pending payments" card links here with ?filter=pending
     var requestedFilter = new URLSearchParams(window.location.search).get('filter');
-    // Timeframe always opens on Daily (browsers otherwise restore the last choice on reload / Back)
-    var tfDefault = document.getElementById('invoiceDateFilterSelect');
-    if (tfDefault) tfDefault.value = 'daily';
     if (requestedFilter && filterSelect.querySelector('option[value="' + requestedFilter + '"]')) {
       filterSelect.value = requestedFilter;
       activeFilter = requestedFilter;
-      // Show every matching invoice, not just today's
-      if (tfDefault) tfDefault.value = 'all';
     }
     filterSelect.addEventListener('change', function () {
       if (invDateRangeMenu) invDateRangeMenu.classList.remove('open');
