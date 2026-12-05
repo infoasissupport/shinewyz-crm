@@ -92,6 +92,7 @@ class CarwashApiController extends Controller
     public function getDashboardStats(Request $request)
     {
         $userId = $this->currentUserId();
+        $this->healJobCardTimestamps($userId);
         $today = now()->toDateString();
 
         $todayBookings = $this->applyBranchFilter(Booking::where('user_id', $userId), $request)->whereDate('created_at', $today)->count();
@@ -108,7 +109,17 @@ class CarwashApiController extends Controller
         $carsWaiting = $waitingBookingsCount + $activeJobCardsCount;
         $completedToday = $this->applyBranchFilter(JobCard::where('user_id', $userId), $request)
             ->where('stage', 'completed')
-            ->whereDate('updated_at', $today)
+            ->where(function ($query) use ($today) {
+                if (Schema::hasColumn('job_cards', 'completed_at_at')) {
+                    $query->whereDate('completed_at_at', $today)
+                        ->orWhere(function ($sub) use ($today) {
+                            $sub->whereNull('completed_at_at')
+                                ->whereDate('created_at', $today);
+                        });
+                } else {
+                    $query->whereDate('created_at', $today);
+                }
+            })
             ->where(function ($query) {
                 $query->whereNull('booking_id')
                     ->orWhereIn('booking_id', function ($q) {
@@ -1458,6 +1469,7 @@ FILES:
     public function getJobCards(Request $request)
     {
         $userId = $this->currentUserId();
+        $this->healJobCardTimestamps($userId);
         $query = JobCard::with('invoice')
             ->where('user_id', $userId)
             ->where(function ($query) {
@@ -1501,6 +1513,14 @@ FILES:
             $booking = Booking::where('user_id', $userId)->find($validated['booking_id']);
         }
 
+        $vehicle = $this->resolveVehicleString(
+            $userId,
+            $validated['vehicle'],
+            $validated['customer'] ?? ($booking->customer ?? null),
+            $validated['phone'] ?? ($booking->phone ?? null),
+            $booking
+        );
+
         $latestJobCard = JobCard::where('user_id', $userId)
             ->orderBy('id', 'desc')
             ->first();
@@ -1518,7 +1538,7 @@ FILES:
         $cardData = [
             'id' => $this->nextJobCardId(),
             'user_id' => $userId,
-            'vehicle' => $validated['vehicle'],
+            'vehicle' => $vehicle,
             'service' => $validated['service'],
             'staff' => $validated['staff'],
             'bay' => $validated['bay'] ?? '',
@@ -1757,7 +1777,118 @@ FILES:
             }
         }
 
+        $customers = Customer::where('user_id', $userId)->with('vehicles')->get();
+        $customersByName = [];
+        $customersByPhone = [];
+        foreach ($customers as $c) {
+            $cName = strtolower(trim($c->name));
+            if ($cName !== '') {
+                $customersByName[$cName] = $c;
+            }
+            $cPhone = preg_replace('/\D/', '', (string) $c->phone);
+            if ($cPhone !== '') {
+                $customersByPhone[$cPhone] = $c;
+            }
+        }
+
+        $allJobCards = \App\Models\JobCard::where('user_id', $userId)->get();
+        $jobCardsById = $allJobCards->keyBy('id');
+        $bookingIds = $allJobCards->pluck('booking_id')->filter()->unique();
+        $bookingsById = \App\Models\Booking::where('user_id', $userId)->whereIn('id', $bookingIds)->get()->keyBy('id');
+
         foreach ($invoices as $inv) {
+            $currentVeh = trim((string) ($inv->vehicle ?? ''));
+            $hasPlate = false;
+            if ($currentVeh !== '') {
+                if (str_contains($currentVeh, '(')) {
+                    $hasPlate = true;
+                } else {
+                    $clean = preg_replace('/[\s-]/', '', $currentVeh);
+                    if (preg_match('/[A-Za-z]/', $clean) && preg_match('/\d/', $clean) && strlen($clean) <= 15) {
+                        $hasPlate = true;
+                    }
+                }
+            }
+
+            if (! $hasPlate) {
+                $resolvedPlate = null;
+                $resolvedModel = $currentVeh;
+
+                if (!empty($inv->job_card_id) && isset($jobCardsById[$inv->job_card_id])) {
+                    $jc = $jobCardsById[$inv->job_card_id];
+                    if (!empty($jc->vehicle) && str_contains($jc->vehicle, '(')) {
+                        $parsedJc = $this->parseVehicleLabel($jc->vehicle);
+                        if (!empty($parsedJc['plate']) && $parsedJc['plate'] !== '—') {
+                            $resolvedPlate = $parsedJc['plate'];
+                            $resolvedModel = $resolvedModel ?: $parsedJc['model'];
+                        }
+                    } elseif (!empty($jc->booking_id) && isset($bookingsById[$jc->booking_id])) {
+                        $b = $bookingsById[$jc->booking_id];
+                        if (!empty($b->vehicle_plate)) {
+                            $resolvedPlate = trim($b->vehicle_plate);
+                            $resolvedModel = $resolvedModel ?: trim($b->vehicle ?? '');
+                        }
+                    }
+                }
+
+                if (!$resolvedPlate) {
+                    $matchedCustomer = null;
+                    $cName = strtolower(trim((string) $inv->customer));
+                    if ($cName !== '' && isset($customersByName[$cName])) {
+                        $matchedCustomer = $customersByName[$cName];
+                    }
+                    if (!$matchedCustomer) {
+                        $cPhone = preg_replace('/\D/', '', (string) $inv->phone);
+                        if ($cPhone !== '' && isset($customersByPhone[$cPhone])) {
+                            $matchedCustomer = $customersByPhone[$cPhone];
+                        }
+                    }
+
+                    if ($matchedCustomer && $matchedCustomer->vehicles && $matchedCustomer->vehicles->isNotEmpty()) {
+                        $cleanModel = strtolower(trim($resolvedModel));
+                        $matchedVeh = null;
+                        if ($cleanModel !== '') {
+                            foreach ($matchedCustomer->vehicles as $cv) {
+                                if (!empty($cv->brand) && (strtolower(trim($cv->brand)) === $cleanModel || stripos($cleanModel, strtolower(trim($cv->brand))) !== false)) {
+                                    $matchedVeh = $cv;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!$matchedVeh) {
+                            $matchedVeh = $matchedCustomer->vehicles->first();
+                        }
+                        if ($matchedVeh && !empty($matchedVeh->plate)) {
+                            $resolvedPlate = trim($matchedVeh->plate);
+                            $resolvedModel = $resolvedModel ?: trim($matchedVeh->brand ?? '');
+                        }
+                    }
+                }
+
+                if ($resolvedPlate) {
+                    $resolvedModel = trim($resolvedModel);
+                    if ($resolvedModel !== '' && strcasecmp($resolvedPlate, $resolvedModel) !== 0) {
+                        $newVehString = $resolvedPlate . " (" . $resolvedModel . ")";
+                    } else {
+                        $newVehString = $resolvedPlate;
+                    }
+                    $inv->vehicle = $newVehString;
+                    DB::table('invoices')->where('id', $inv->id)->update(['vehicle' => $newVehString]);
+
+                    if (!empty($inv->job_card_id) && isset($jobCardsById[$inv->job_card_id])) {
+                        $jc = $jobCardsById[$inv->job_card_id];
+                        if ($jc->vehicle !== $newVehString) {
+                            $jc->vehicle = $newVehString;
+                            DB::table('job_cards')->where('id', $jc->id)->update(['vehicle' => $newVehString]);
+                        }
+                    }
+                }
+            }
+
+            $parsedLabel = $this->parseVehicleLabel($inv->vehicle);
+            $inv->vehicle_plate = $parsedLabel['plate'];
+            $inv->vehicle_model = $parsedLabel['model'];
+
             $count = 0;
             $lastWash = null;
             if (!empty($inv->vehicle)) {
@@ -2010,7 +2141,13 @@ FILES:
             $invoiceData['job_card_id'] = $card->id;
         }
         if (Schema::hasColumn('invoices', 'vehicle')) {
-            $invoiceData['vehicle'] = $card->vehicle;
+            $invoiceData['vehicle'] = $this->resolveVehicleString(
+                $userId,
+                $card->vehicle,
+                $card->customer ?: ($booking->customer ?? null),
+                $card->phone ?: ($booking->phone ?? null),
+                $booking
+            );
         }
         if (Schema::hasColumn('invoices', 'branch_id')) {
             $invoiceData['branch_id'] = $branchId;
@@ -2368,6 +2505,160 @@ FILES:
         }
 
         return 'KL';
+    }
+
+    private function healJobCardTimestamps($userId): void
+    {
+        if (! $userId) {
+            return;
+        }
+
+        try {
+            $today = now()->toDateString();
+
+            // 1. If completed_at_at is set, restore updated_at to completed_at_at if updated_at was bumped to today
+            if (Schema::hasColumn('job_cards', 'completed_at_at')) {
+                $cards = DB::table('job_cards')
+                    ->where('user_id', $userId)
+                    ->where('stage', 'completed')
+                    ->whereNotNull('completed_at_at')
+                    ->whereDate('completed_at_at', '<', $today)
+                    ->whereDate('updated_at', $today)
+                    ->get(['id', 'completed_at_at']);
+
+                foreach ($cards as $card) {
+                    DB::table('job_cards')->where('id', $card->id)->update(['updated_at' => $card->completed_at_at]);
+                }
+            }
+
+            // 2. If completed_at_at is NULL, but created_at was before today, and updated_at was bumped to today
+            $oldCards = DB::table('job_cards')
+                ->where('user_id', $userId)
+                ->where('stage', 'completed')
+                ->where(function ($q) {
+                    if (Schema::hasColumn('job_cards', 'completed_at_at')) {
+                        $q->whereNull('completed_at_at');
+                    }
+                })
+                ->whereDate('created_at', '<', $today)
+                ->whereDate('updated_at', $today)
+                ->get(['id', 'created_at']);
+
+            foreach ($oldCards as $card) {
+                $inv = DB::table('invoices')
+                    ->where('user_id', $userId)
+                    ->where('job_card_id', $card->id)
+                    ->first(['created_at', 'date']);
+
+                $origTime = $card->created_at;
+                if ($inv && ! empty($inv->created_at)) {
+                    $origTime = $inv->created_at;
+                }
+
+                $updateData = ['updated_at' => $origTime];
+                if (Schema::hasColumn('job_cards', 'completed_at_at')) {
+                    $updateData['completed_at_at'] = $origTime;
+                }
+                DB::table('job_cards')->where('id', $card->id)->update($updateData);
+            }
+        } catch (\Throwable $e) {
+            // Silently ignore if schema differences exist
+        }
+    }
+
+    private function parseVehicleLabel($vehicleString): array
+    {
+        $raw = trim((string) $vehicleString);
+        if ($raw === '') {
+            return ['plate' => '—', 'model' => '—'];
+        }
+
+        if (preg_match('/^([^()]+)\((.*)\)$/', $raw, $m)) {
+            $part1 = trim($m[1]);
+            $part2 = trim($m[2]);
+
+            if (preg_match('/\(([^()]+)\)/', $part2, $subM)) {
+                $part2 = trim($subM[1]);
+            }
+
+            if (!preg_match('/\d/', $part1) && preg_match('/\d/', $part2)) {
+                return ['plate' => strtoupper($part2), 'model' => $part1 ?: '—'];
+            }
+            return ['plate' => strtoupper($part1), 'model' => $part2 ?: '—'];
+        }
+
+        $clean = preg_replace('/[\s-]/', '', $raw);
+        if (preg_match('/[A-Za-z]/', $clean) && preg_match('/\d/', $clean) && strlen($clean) <= 15) {
+            return ['plate' => strtoupper($raw), 'model' => '—'];
+        }
+
+        return ['plate' => '—', 'model' => $raw];
+    }
+
+    private function resolveVehicleString(int|string|null $userId, ?string $vehicle, ?string $customerName, ?string $phone, ?Booking $booking = null): string
+    {
+        $v = trim((string) $vehicle);
+
+        if (str_contains($v, '(')) {
+            return $v;
+        }
+
+        $clean = preg_replace('/[\s-]/', '', $v);
+        $isPlateOnly = (preg_match('/[A-Za-z]/', $clean) && preg_match('/\d/', $clean) && strlen($clean) <= 15);
+
+        // 1. Check booking
+        if ($booking && !empty($booking->vehicle_plate)) {
+            $plate = trim($booking->vehicle_plate);
+            $model = $isPlateOnly ? trim($booking->vehicle ?? '') : $v;
+            if ($model === '' && !empty($booking->vehicle)) {
+                $model = trim($booking->vehicle);
+            }
+            if ($model !== '' && strcasecmp($plate, $model) !== 0) {
+                return "$plate ($model)";
+            }
+            return $plate;
+        }
+
+        // 2. Check Customer and vehicles table
+        if ($userId) {
+            $cust = Customer::where('user_id', $userId)
+                ->where(function ($q) use ($customerName, $phone) {
+                    if (!empty($customerName)) {
+                        $q->where('name', $customerName);
+                    }
+                    if (!empty($phone)) {
+                        $q->orWhere('phone', $phone);
+                    }
+                })
+                ->with('vehicles')
+                ->first();
+
+            if ($cust && $cust->vehicles && $cust->vehicles->isNotEmpty()) {
+                $matchedVeh = null;
+                if (!$isPlateOnly && $v !== '') {
+                    $cleanModel = strtolower($v);
+                    foreach ($cust->vehicles as $cv) {
+                        if (!empty($cv->brand) && (strtolower(trim($cv->brand)) === $cleanModel || stripos($cleanModel, strtolower(trim($cv->brand))) !== false)) {
+                            $matchedVeh = $cv;
+                            break;
+                        }
+                    }
+                }
+                if (!$matchedVeh) {
+                    $matchedVeh = $cust->vehicles->first();
+                }
+                if ($matchedVeh && !empty($matchedVeh->plate)) {
+                    $plate = trim($matchedVeh->plate);
+                    $model = $isPlateOnly ? trim($matchedVeh->brand ?? '') : ($v !== '' ? $v : trim($matchedVeh->brand ?? ''));
+                    if ($model !== '' && strcasecmp($plate, $model) !== 0) {
+                        return "$plate ($model)";
+                    }
+                    return $plate;
+                }
+            }
+        }
+
+        return $v;
     }
 
     private function extractVehiclePlate($vehicleString): string
