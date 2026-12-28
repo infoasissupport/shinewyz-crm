@@ -400,21 +400,34 @@ class CarwashApiController extends Controller
         // Order waiting washes by newly added first
         $bookings = $query->orderByDesc('created_at')->get();
 
+        // Preload job cards in 1 query to avoid N+1 queries per booking
+        $jobCards = JobCard::where('user_id', $userId)
+            ->orderByDesc('id')
+            ->get(['id', 'booking_id', 'phone', 'vehicle', 'stage']);
+
+        $jobCardsByBookingId = [];
+        $unlinkedByPhone = [];
+        foreach ($jobCards as $jc) {
+            if (!empty($jc->booking_id)) {
+                if (!isset($jobCardsByBookingId[$jc->booking_id])) {
+                    $jobCardsByBookingId[$jc->booking_id] = $jc;
+                }
+            } elseif (!empty($jc->phone)) {
+                $unlinkedByPhone[$jc->phone][] = $jc;
+            }
+        }
+
         foreach ($bookings as $b) {
-            $jobCard = JobCard::where('user_id', $userId)
-                ->where(function ($q) use ($b) {
-                    $q->where('booking_id', $b->id);
-                    if ($b->phone && $b->vehicle_plate) {
-                        // Fallback only if no booking_id, but MUST match both phone and vehicle plate!
-                        $q->orWhere(function($sub) use ($b) {
-                            $sub->whereNull('booking_id')
-                                ->where('phone', $b->phone)
-                                ->where('vehicle', 'LIKE', $b->vehicle_plate.'%');
-                        });
+            $jobCard = $jobCardsByBookingId[$b->id] ?? null;
+
+            if (!$jobCard && $b->phone && $b->vehicle_plate && isset($unlinkedByPhone[$b->phone])) {
+                foreach ($unlinkedByPhone[$b->phone] as $cand) {
+                    if (stripos((string) $cand->vehicle, (string) $b->vehicle_plate) === 0) {
+                        $jobCard = $cand;
+                        break;
                     }
-                })
-                ->orderByDesc('id')
-                ->first();
+                }
+            }
 
             if ($jobCard) {
                 $targetStatus = match ($jobCard->stage) {
@@ -688,29 +701,55 @@ FILES:
         $query = $this->applyBranchFilter($query, $request);
         $vehicles = $query->orderBy('updated_at', 'desc')->get();
 
-        // Auto-heal any vehicle incorrectly attached to an existing customer with a different phone
+        // Preload vehicle counts per customer in 1 query to avoid N+1 queries during auto-heal
+        $vehicleCountsByCustomer = Vehicle::where('user_id', $userId)
+            ->whereNotNull('customer_id')
+            ->selectRaw('customer_id, COUNT(*) as cnt')
+            ->groupBy('customer_id')
+            ->pluck('cnt', 'customer_id')
+            ->all();
+
+        $needsAutoHeal = false;
         foreach ($vehicles as $v) {
-            if ($v->customer && $v->plate) {
-                $latestBooking = Booking::where('user_id', $userId)
-                    ->where(function ($q) use ($v) {
-                        $q->where('vehicle_plate', $v->plate)
-                          ->orWhere('vehicle', 'like', $v->plate . '%');
-                    })
-                    ->whereNotNull('phone')
-                    ->where('phone', '!=', '')
-                    ->orderByDesc('id')
-                    ->first();
+            if ($v->customer && $v->plate && ($vehicleCountsByCustomer[$v->customer_id] ?? 0) > 1) {
+                $needsAutoHeal = true;
+                break;
+            }
+        }
 
-                if ($latestBooking && !empty($latestBooking->phone) && $latestBooking->phone !== $v->customer->phone) {
-                    $otherVehiclesCount = Vehicle::where('user_id', $userId)
-                        ->where('customer_id', $v->customer_id)
-                        ->where('id', '!=', $v->id)
-                        ->count();
+        if ($needsAutoHeal) {
+            $bookings = Booking::where('user_id', $userId)
+                ->whereNotNull('phone')
+                ->where('phone', '!=', '')
+                ->orderByDesc('id')
+                ->get(['id', 'customer', 'phone', 'vehicle', 'vehicle_plate', 'branch_id']);
 
-                    if ($otherVehiclesCount > 0) {
-                        $properCustomer = Customer::where('user_id', $userId)
-                            ->where('phone', $latestBooking->phone)
-                            ->first();
+            $latestBookingByNormPlate = [];
+            foreach ($bookings as $b) {
+                if (!empty($b->vehicle_plate)) {
+                    $np = $this->normalizePlate($b->vehicle_plate);
+                    if ($np !== '' && !isset($latestBookingByNormPlate[$np])) {
+                        $latestBookingByNormPlate[$np] = $b;
+                    }
+                }
+                if (!empty($b->vehicle)) {
+                    $extracted = $this->extractVehiclePlate($b->vehicle);
+                    $np = $this->normalizePlate($extracted !== '' ? $extracted : $b->vehicle);
+                    if ($np !== '' && !isset($latestBookingByNormPlate[$np])) {
+                        $latestBookingByNormPlate[$np] = $b;
+                    }
+                }
+            }
+
+            $customersByPhone = Customer::where('user_id', $userId)->get()->keyBy('phone');
+
+            foreach ($vehicles as $v) {
+                if ($v->customer && $v->plate && ($vehicleCountsByCustomer[$v->customer_id] ?? 0) > 1) {
+                    $normPlate = $this->normalizePlate($v->plate);
+                    $latestBooking = $normPlate !== '' ? ($latestBookingByNormPlate[$normPlate] ?? null) : null;
+
+                    if ($latestBooking && !empty($latestBooking->phone) && $latestBooking->phone !== $v->customer->phone) {
+                        $properCustomer = $customersByPhone->get($latestBooking->phone);
 
                         if (! $properCustomer) {
                             $properCustomer = Customer::create([
@@ -729,7 +768,11 @@ FILES:
                                 'notes' => 'Created automatically from booking appointment',
                                 'membership' => 'No active membership',
                             ]);
+                            $customersByPhone->put($latestBooking->phone, $properCustomer);
                         }
+
+                        $vehicleCountsByCustomer[$v->customer_id] = max(0, ($vehicleCountsByCustomer[$v->customer_id] ?? 1) - 1);
+                        $vehicleCountsByCustomer[$properCustomer->id] = ($vehicleCountsByCustomer[$properCustomer->id] ?? 0) + 1;
 
                         $v->customer_id = $properCustomer->id;
                         $v->save();
@@ -743,26 +786,59 @@ FILES:
                 ->where('stage', 'completed')
                 ->get(['vehicle', 'service']);
 
+        // Pre-index completed job cards by normalized plate in O(M) instead of O(N * M)
+        $statsByNormPlate = [];
+        $unstructuredJobCards = [];
+        foreach ($jobCards as $jc) {
+            $rawVeh = (string) $jc->vehicle;
+            $extracted = $this->extractVehiclePlate($rawVeh);
+            $normJc = $this->normalizePlate($extracted);
+
+            $jcServices = [];
+            foreach (explode(',', (string) $jc->service) as $service) {
+                $service = trim($service);
+                if ($service !== '') {
+                    $jcServices[strtolower($service)] = $service;
+                }
+            }
+
+            if (strlen($normJc) >= 3 && (str_contains($rawVeh, '(') || !str_contains(trim($rawVeh), ' '))) {
+                if (!isset($statsByNormPlate[$normJc])) {
+                    $statsByNormPlate[$normJc] = ['count' => 0, 'services' => []];
+                }
+                $statsByNormPlate[$normJc]['count']++;
+                foreach ($jcServices as $k => $s) {
+                    $statsByNormPlate[$normJc]['services'][$k] = $s;
+                }
+            } else {
+                $unstructuredJobCards[] = [
+                    'raw' => $rawVeh,
+                    'norm' => $this->normalizePlate($rawVeh),
+                    'services' => $jcServices,
+                ];
+            }
+        }
+
         foreach ($vehicles as $v) {
             $count = 0;
             $services = [];
             if ($v->plate) {
                 $normPlate = $this->normalizePlate($v->plate);
-                foreach ($jobCards as $jc) {
-                    $normJc = $this->normalizePlate($jc->vehicle);
+                if (strlen($normPlate) >= 3 && isset($statsByNormPlate[$normPlate])) {
+                    $count = $statsByNormPlate[$normPlate]['count'];
+                    $services = $statsByNormPlate[$normPlate]['services'];
+                }
+                foreach ($unstructuredJobCards as $ujc) {
                     $matches = false;
-                    if (strlen($normPlate) >= 3 && strpos($normJc, $normPlate) !== false) {
+                    if (strlen($normPlate) >= 3 && strpos($ujc['norm'], $normPlate) !== false) {
                         $matches = true;
-                    } elseif (stripos($jc->vehicle, $v->plate) !== false) {
+                    } elseif (stripos($ujc['raw'], $v->plate) !== false) {
                         $matches = true;
                     }
                     if ($matches) {
                         $count++;
-                        foreach (explode(',', (string) $jc->service) as $service) {
-                            $service = trim($service);
-                            if ($service !== '') {
-                                $services[strtolower($service)] = $service;
-                            }
+                        foreach ($ujc['services'] as $k => $s) {
+                            $services[$k] = $s;
                         }
                     }
                 }
